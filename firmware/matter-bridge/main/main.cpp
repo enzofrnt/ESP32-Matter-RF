@@ -69,13 +69,6 @@ static uint8_t g_seq = 0;
 
 // --- RF helpers ----------------------------------------------------------
 
-static int rssi(char raw) {
-    uint8_t rssi_dec = (uint8_t)raw;
-    uint8_t rssi_offset = 74;
-    if (rssi_dec >= 128) return ((int)(rssi_dec - 256) / 2) - rssi_offset;
-    return (rssi_dec / 2) - rssi_offset;
-}
-
 // Perform a single RF transaction (with retransmission) and wait for a
 // sequence-matched ACK.
 //   op         : 'S' (set state) or 'Q' (query state)
@@ -154,10 +147,7 @@ static void update_matter_state(uint8_t relay_idx_0based, bool state)
     // callback sees g_state == desired and does not re-trigger an RF command.
     g_state[relay_idx_0based] = state;
 
-    esp_matter_attr_val_t val;
-    memset(&val, 0, sizeof(esp_matter_attr_val_t));
-    val.type  = 0x10; // ZCL Boolean
-    val.val.b = state;
+    esp_matter_attr_val_t val = esp_matter_bool(state);
 
     // All Matter interactions must happen with the CHIP stack lock held.
     chip::DeviceLayer::PlatformMgr().LockChipStack();
