@@ -51,6 +51,23 @@ Lint / static analysis: this project has no separate linter. The compiler warnin
 `idf.py build` are the lint signal. There is no automated test suite in the repo; `idf.py build`
 (which cross-compiles and links the full image) is the end-to-end correctness check.
 
+### RF protocol between the two firmwares (non-obvious)
+- Wire protocol (both directions share one sync word, address check disabled):
+  SET `S<relay><0|1><seq>`, QUERY `Q<relay><seq>`, ACK `A<relay>:<0|1><seq>`.
+  The `<seq>` byte correlates an ACK with its request; the bridge requires an
+  ACK of length >= 5.
+- **Firmware update order matters:** flash `relay-device` BEFORE `matter-bridge`.
+  A new bridge expects the 5-byte ACK (with `<seq>`); an old relay only sends a
+  4-byte ACK, so a new-bridge/old-relay combo sees every transaction as
+  "no ACK" and marks all relays offline.
+- Security: the RF link has no authentication/encryption (anyone in range can
+  drive a relay). This is a known, deliberately deferred limitation; the
+  sequence number is for correlation only, not anti-replay.
+- Shared relay state in the bridge (`g_state`/`g_relay_offline`/…) is `volatile`
+  and touched by both the CHIP callback thread and the single `rf_task`. A mutex
+  is intentionally avoided (lock-order inversion risk with the CHIP stack lock);
+  single-byte accesses are atomic on Xtensa and the periodic sync self-heals.
+
 ### Non-obvious gotchas discovered during setup
 - **Do NOT run `idf.py set-target esp32`.** Both `sdkconfig.example` files already target `esp32`.
   `set-target` regenerates `sdkconfig` from defaults and silently drops Matter-required options
