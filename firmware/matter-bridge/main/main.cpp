@@ -16,6 +16,7 @@
 
 extern "C" {
 #include <cc1101.h>
+#include <rf_protocol.h>
 }
 
 #include <esp_matter.h>
@@ -68,13 +69,6 @@ static uint8_t g_seq = 0;
 
 // --- RF helpers ----------------------------------------------------------
 
-static int rssi(char raw) {
-    uint8_t rssi_dec = (uint8_t)raw;
-    uint8_t rssi_offset = 74;
-    if (rssi_dec >= 128) return ((int)(rssi_dec - 256) / 2) - rssi_offset;
-    return (rssi_dec / 2) - rssi_offset;
-}
-
 // Perform a single RF transaction (with retransmission) and wait for a
 // sequence-matched ACK.
 //   op         : 'S' (set state) or 'Q' (query state)
@@ -90,7 +84,7 @@ static bool rf_do_transaction(char op, uint8_t relay_1b, bool set_state, bool *a
 
     tx.data[0] = (uint8_t)op;
     tx.data[1] = (uint8_t)('0' + relay_1b);
-    if (op == 'S') {
+    if (op == RF_PROTO_OP_SET) {
         tx.data[2] = (uint8_t)(set_state ? '1' : '0');
         tx.data[3] = seq;
         tx.length  = 4;
@@ -116,7 +110,7 @@ static bool rf_do_transaction(char op, uint8_t relay_1b, bool set_state, bool *a
                 (void)cc1101_wait_packet(rem_ms);
 
                 if (receiveData(&rx) > 0 && rx.crc_ok &&
-                    rx.length >= 5 && rx.data[0] == 'A' &&
+                    rx.length >= RF_PROTO_ACK_LEN && rx.data[0] == RF_PROTO_OP_ACK &&
                     (uint8_t)(rx.data[1] - '0') == relay_1b &&
                     rx.data[4] == seq) {
                     if (ack_state) *ack_state = (rx.data[3] == '1');
@@ -153,10 +147,7 @@ static void update_matter_state(uint8_t relay_idx_0based, bool state)
     // callback sees g_state == desired and does not re-trigger an RF command.
     g_state[relay_idx_0based] = state;
 
-    esp_matter_attr_val_t val;
-    memset(&val, 0, sizeof(esp_matter_attr_val_t));
-    val.type  = 0x10; // ZCL Boolean
-    val.val.b = state;
+    esp_matter_attr_val_t val = esp_matter_bool(state);
 
     // All Matter interactions must happen with the CHIP stack lock held.
     chip::DeviceLayer::PlatformMgr().LockChipStack();
@@ -186,7 +177,7 @@ static void rf_set_relay(uint8_t relay_1b, bool state)
 
     ESP_LOGI(TAG, "RF: set relay %u -> %d", relay_1b, (int)state);
 
-    if (rf_do_transaction('S', relay_1b, state, &ack_state)) {
+    if (rf_do_transaction(RF_PROTO_OP_SET, relay_1b, state, &ack_state)) {
         g_comm_failures[idx] = 0;
         g_relay_offline[idx] = false;
         if (ack_state != state) {
@@ -229,7 +220,7 @@ static void rf_sync_all(void)
         uint8_t relay_1b = (uint8_t)(i + 1);
         bool actual;
 
-        if (rf_do_transaction('Q', relay_1b, false, &actual)) {
+        if (rf_do_transaction(RF_PROTO_OP_QUERY, relay_1b, false, &actual)) {
             g_comm_failures[i] = 0;
             if (g_relay_offline[i]) {
                 ESP_LOGI(TAG, "SYNC: relay %u back ONLINE", relay_1b);
@@ -240,7 +231,7 @@ static void rf_sync_all(void)
                 ESP_LOGW(TAG, "SYNC: mismatch relay %u (Matter=%d, relay=%d), correcting",
                          relay_1b, (int)g_state[i], (int)actual);
                 bool ack;
-                if (rf_do_transaction('S', relay_1b, g_state[i], &ack)) {
+                if (rf_do_transaction(RF_PROTO_OP_SET, relay_1b, g_state[i], &ack)) {
                     g_state[i] = ack;
                 } else {
                     // Could not correct the relay: reflect reality in the UI.
@@ -397,8 +388,7 @@ static esp_err_t init_cc1101_from_kconfig(void)
         return ESP_FAIL;
     }
 
-    uint8_t syncWord[2] = {199, 10};
-    setSyncWordArray(syncWord);
+    setSyncWord(RF_PROTO_SYNC_H, RF_PROTO_SYNC_L);
     int channel = 0;
 #ifdef CONFIG_CC1101_CHANNEL
     channel = CONFIG_CC1101_CHANNEL;
@@ -453,6 +443,16 @@ extern "C" void app_main(void)
     }
 
     xTaskCreate(factory_reset_button_task, "factory_reset", 3072, NULL, 2, NULL);
+
+    // Without a working radio no RF task consumes the command queue: mark all
+    // relays offline so the attribute callback rejects commands right away
+    // instead of silently queueing the first few and dropping the rest.
+    if (!cc1101_initialized) {
+        ESP_LOGE(TAG, "CC1101 unavailable: marking all relays OFFLINE");
+        for (int i = 0; i < NUM_RELAYS; i++) {
+            g_relay_offline[i] = true;
+        }
+    }
 
     // Single RF owner task, pinned to the APP core to isolate RF timing from
     // the Wi-Fi/BLE/Matter stack (pinned to core 0). Falls back to no affinity

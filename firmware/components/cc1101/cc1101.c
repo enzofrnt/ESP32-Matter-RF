@@ -514,8 +514,10 @@ esp_err_t init(uint8_t freq, uint8_t mode)
 		_power0db = PA_0dbPower_915;
 		_powerMax = PA_MaxPower_915;
 	} else {
-		ESP_LOGE(TAG, "Illegal Freqiency");
-		vTaskDelete(NULL);
+		// Report the error to the caller instead of killing the calling task
+		// (init() runs in the caller's context, e.g. app_main).
+		ESP_LOGE(TAG, "Illegal frequency (%d)", freq);
+		return ESP_ERR_INVALID_ARG;
 	}
 
 	// Initialize SPI
