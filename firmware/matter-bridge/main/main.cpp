@@ -7,7 +7,7 @@
 #include "freertos/queue.h"
 #include "esp_log.h"
 #include "esp_system.h"
-#include "esp_task_wdt.h" 
+#include "esp_timer.h"
 
 #include "nvs_flash.h"
 #include "esp_event.h"
@@ -26,11 +26,23 @@ extern "C" {
 #include <app/clusters/on-off-server/on-off-server.h>
 #include <app/server/Server.h>
 
-// --- AJOUT CRITIQUE POUR LE THREAD SAFETY ---
+// --- Thread safety for Matter stack access ---
 #include <platform/CHIPDeviceLayer.h>
-// --------------------------------------------
+// ---------------------------------------------
 
 static const char *TAG = "TX_MATTER";
+
+// --- RF communication tuning ---------------------------------------------
+#define NUM_RELAYS          8
+#define MAX_COMM_FAILURES   3     // consecutive failed transactions -> offline
+#define RF_TX_RETRIES       3     // (re)transmissions per transaction
+#define RF_ACK_TIMEOUT_MS   120   // ACK wait window per transmission
+#define RF_INTER_RELAY_MS   30    // breathing room between relays during sync
+#ifdef CONFIG_SYNC_STATUS_INTERVAL_SEC
+#define SYNC_INTERVAL_SEC   CONFIG_SYNC_STATUS_INTERVAL_SEC
+#else
+#define SYNC_INTERVAL_SEC   30
+#endif
 
 typedef struct {
     uint8_t relay_idx_1based;
@@ -38,13 +50,22 @@ typedef struct {
 } rf_command_t;
 
 static QueueHandle_t rf_command_queue = NULL;
-static bool g_state[8] = {false};
-static uint16_t g_endpoint_ids[8] = {0};
-static uint8_t g_comm_failures[8] = {0}; // Compteur d'échecs consécutifs
-static bool g_relay_offline[8] = {false}; // État de communication (true = offline)
-#define MAX_COMM_FAILURES 3 // Nombre d'échecs avant de marquer comme offline
 
-// --- Utilitaires RF ---
+// Shared relay state. Everything RF-related runs in the single rf_task; only
+// the Matter attribute callback (CHIP thread) also touches these. They are
+// single-byte values marked volatile; the periodic sync self-heals any rare
+// interleaving. (A mutex is intentionally avoided here to prevent lock-order
+// inversion with the CHIP stack lock taken in update_matter_state().)
+static volatile bool    g_state[NUM_RELAYS]         = {false};
+static uint16_t         g_endpoint_ids[NUM_RELAYS]  = {0};
+static volatile uint8_t g_comm_failures[NUM_RELAYS] = {0};
+static volatile bool    g_relay_offline[NUM_RELAYS] = {false};
+
+// Sequence number used to correlate an ACK with the request that produced it.
+// Only ever accessed from rf_task, so no synchronization is required.
+static uint8_t g_seq = 0;
+
+// --- RF helpers ----------------------------------------------------------
 
 static int rssi(char raw) {
     uint8_t rssi_dec = (uint8_t)raw;
@@ -53,213 +74,68 @@ static int rssi(char raw) {
     return (rssi_dec / 2) - rssi_offset;
 }
 
-static bool wait_for_ack(uint8_t relay_idx_1based, CCPACKET *out_pkt)
+// Perform a single RF transaction (with retransmission) and wait for a
+// sequence-matched ACK.
+//   op         : 'S' (set state) or 'Q' (query state)
+//   relay_1b   : relay index 1..8
+//   set_state  : desired state (only used for 'S')
+//   ack_state  : out - state reported by the relay in its ACK (may be NULL)
+// Returns true if a valid, sequence-matched ACK was received.
+static bool rf_do_transaction(char op, uint8_t relay_1b, bool set_state, bool *ack_state)
 {
-    setRxState();
-    const int max_retries = 15; // Réduit de 20 à 15 pour réduire le timeout max (150ms au lieu de 200ms)
+    CCPACKET tx;
+    CCPACKET rx;
+    uint8_t seq = ++g_seq;
 
-    for (int i = 0; i < max_retries; i++) {
-        // Réinitialiser le watchdog à CHAQUE itération pour éviter les timeouts
-        esp_task_wdt_reset();
-        taskYIELD(); // Forcer le changement de contexte à chaque itération
-        
-        if (packet_available()) {
-            if (receiveData(out_pkt) > 0) {
-                if (out_pkt->crc_ok) {
-                    if (out_pkt->length >= 4 && out_pkt->data[0] == 'A') {
-                        uint8_t got = (uint8_t)(out_pkt->data[1] - '0');
-                        if (got == relay_idx_1based) {
-                            esp_task_wdt_reset(); // Réinitialiser avant de retourner
-                            return true;
-                        }
+    tx.data[0] = (uint8_t)op;
+    tx.data[1] = (uint8_t)('0' + relay_1b);
+    if (op == 'S') {
+        tx.data[2] = (uint8_t)(set_state ? '1' : '0');
+        tx.data[3] = seq;
+        tx.length  = 4;
+    } else { // 'Q'
+        tx.data[2] = seq;
+        tx.length  = 3;
+    }
+
+    for (int attempt = 0; attempt < RF_TX_RETRIES; attempt++) {
+        bool tx_ok = sendData(tx); // false if channel busy (CCA) or FIFO error
+
+        if (tx_ok) {
+            // Make sure we are listening, then block (sleep) until an ACK
+            // arrives or the per-attempt window elapses.
+            setRxState();
+            int64_t deadline = esp_timer_get_time() + (int64_t)RF_ACK_TIMEOUT_MS * 1000;
+            for (;;) {
+                int64_t now = esp_timer_get_time();
+                if (now >= deadline) break;
+                uint32_t rem_ms = (uint32_t)((deadline - now + 999) / 1000);
+                if (rem_ms == 0) rem_ms = 1;
+
+                if (cc1101_wait_packet(rem_ms)) {
+                    if (receiveData(&rx) > 0 && rx.crc_ok &&
+                        rx.length >= 5 && rx.data[0] == 'A' &&
+                        (uint8_t)(rx.data[1] - '0') == relay_1b &&
+                        rx.data[4] == seq) {
+                        if (ack_state) *ack_state = (rx.data[3] == '1');
+                        return true;
                     }
+                    // Not our ACK (stale/foreign): keep waiting until deadline.
                 }
             }
         }
-        vTaskDelay(pdMS_TO_TICKS(10)); 
+
+        // Back off a little before retransmitting (increasing delay).
+        vTaskDelay(pdMS_TO_TICKS(15 * (attempt + 1)));
     }
-    esp_task_wdt_reset(); // Réinitialiser avant de retourner false
+
     return false;
 }
 
-static void perform_rf_set_state(uint8_t relay_idx_1based, bool state)
-{
-    int idx = (int)relay_idx_1based - 1;
-    
-    // Vérifier si le relais est marqué comme offline
-    if (g_relay_offline[idx]) {
-        ESP_LOGE(TAG, "RF TASK: Relay %u is OFFLINE - command blocked!", relay_idx_1based);
-        return;
-    }
-    
-    CCPACKET pkt_tx;
-    CCPACKET pkt_rx;
-
-    ESP_LOGI(TAG, "RF TASK: Sending set state for Relay %d -> %d", relay_idx_1based, state);
-
-    pkt_tx.data[0] = 'S';
-    pkt_tx.data[1] = (uint8_t)('0' + relay_idx_1based);
-    pkt_tx.data[2] = (uint8_t)(state ? '1' : '0');
-    pkt_tx.length  = 3;
-
-    // Réinitialiser le watchdog avant l'opération RF
-    esp_task_wdt_reset();
-    sendData(pkt_tx);
-    // Réinitialiser immédiatement après sendData (peut bloquer)
-    esp_task_wdt_reset();
-    taskYIELD(); // Forcer le changement de contexte après sendData
-
-    bool ok = wait_for_ack(relay_idx_1based, &pkt_rx);
-    
-    // Réinitialiser après wait_for_ack
-    esp_task_wdt_reset();
-    
-    if (ok) {
-        bool ack_state = (pkt_rx.data[3] == '1');
-        ESP_LOGI(TAG, "RF TASK: ACK OK. Relay %u confirmed state %d (RSSI:%d)", 
-                 relay_idx_1based, (int)ack_state, rssi(pkt_rx.rssi));
-        // Communication réussie : réinitialiser le compteur d'échecs
-        g_comm_failures[idx] = 0;
-        g_relay_offline[idx] = false;
-        
-        // Vérification que l'état confirmé correspond à l'état demandé
-        if (ack_state != state) {
-            ESP_LOGW(TAG, "RF TASK: State mismatch! Requested %d but got %d", 
-                     (int)state, (int)ack_state);
-        }
-    } else {
-        ESP_LOGW(TAG, "RF TASK: NO ACK for relay %u (Timeout)", relay_idx_1based);
-        g_comm_failures[idx]++;
-        
-        // Marquer comme offline après plusieurs échecs
-        if (g_comm_failures[idx] >= MAX_COMM_FAILURES) {
-            g_relay_offline[idx] = true;
-            ESP_LOGE(TAG, "RF TASK: Relay %u marked as OFFLINE after %d failures!", 
-                     relay_idx_1based, g_comm_failures[idx]);
-        }
-    }
-}
-
-// Fonction pour corriger directement l'état d'un relais (utilisée par sync_status_task)
-// Retourne true si la commande a réussi, false sinon
-static bool sync_correct_relay_state(uint8_t relay_idx_1based, bool target_state)
-{
-    int idx = (int)relay_idx_1based - 1;
-    CCPACKET pkt_tx;
-    CCPACKET pkt_rx;
-
-    ESP_LOGI(TAG, "SYNC: Correcting relay %d to state %d", relay_idx_1based, (int)target_state);
-
-    pkt_tx.data[0] = 'S';
-    pkt_tx.data[1] = (uint8_t)('0' + relay_idx_1based);
-    pkt_tx.data[2] = (uint8_t)(target_state ? '1' : '0');
-    pkt_tx.length  = 3;
-
-    // Réinitialiser le watchdog avant l'opération RF
-    esp_task_wdt_reset();
-    sendData(pkt_tx);
-    // Réinitialiser immédiatement après sendData (peut bloquer)
-    esp_task_wdt_reset();
-    taskYIELD(); // Forcer le changement de contexte après sendData
-
-    bool ok = wait_for_ack(relay_idx_1based, &pkt_rx);
-    
-    // Réinitialiser après wait_for_ack
-    esp_task_wdt_reset();
-    
-    if (ok) {
-        bool ack_state = (pkt_rx.data[3] == '1');
-        ESP_LOGI(TAG, "SYNC: Correction successful! Relay %u confirmed state %d (RSSI:%d)", 
-                 relay_idx_1based, (int)ack_state, rssi(pkt_rx.rssi));
-        // Communication réussie : réinitialiser le compteur d'échecs
-        g_comm_failures[idx] = 0;
-        g_relay_offline[idx] = false;
-        
-        // Mettre à jour g_state avec l'état confirmé (devrait correspondre à target_state)
-        // Si ack_state != target_state, on utilise quand même ack_state car c'est l'état réel
-        g_state[idx] = ack_state;
-        
-        // Vérifier que l'état confirmé correspond à l'état demandé
-        if (ack_state != target_state) {
-            ESP_LOGW(TAG, "SYNC: Warning! Requested state %d but relay confirmed %d", 
-                     (int)target_state, (int)ack_state);
-        }
-        
-        return true;
-    } else {
-        ESP_LOGW(TAG, "SYNC: Correction FAILED for relay %u (Timeout)", relay_idx_1based);
-        g_comm_failures[idx]++;
-        
-        // Marquer comme offline après plusieurs échecs
-        if (g_comm_failures[idx] >= MAX_COMM_FAILURES) {
-            if (!g_relay_offline[idx]) {
-                g_relay_offline[idx] = true;
-                ESP_LOGE(TAG, "SYNC: Relay %u marked as OFFLINE after %d failures!", 
-                         relay_idx_1based, g_comm_failures[idx]);
-            }
-        }
-        return false;
-    }
-}
-
-static bool query_rf_relay_state(uint8_t relay_idx_1based, bool *out_state)
-{
-    int idx = (int)relay_idx_1based - 1;
-    CCPACKET pkt_tx;
-    CCPACKET pkt_rx;
-
-    ESP_LOGI(TAG, "SYNC: Querying state for Relay %d", relay_idx_1based);
-
-    pkt_tx.data[0] = 'Q';
-    pkt_tx.data[1] = (uint8_t)('0' + relay_idx_1based);
-    pkt_tx.length  = 2;
-
-    // Réinitialiser le watchdog avant l'opération RF
-    esp_task_wdt_reset();
-    sendData(pkt_tx);
-    // Réinitialiser immédiatement après sendData (peut bloquer)
-    esp_task_wdt_reset();
-    taskYIELD(); // Forcer le changement de contexte après sendData
-
-    bool ok = wait_for_ack(relay_idx_1based, &pkt_rx);
-    
-    // Réinitialiser après wait_for_ack
-    esp_task_wdt_reset();
-    
-    if (ok) {
-        bool relay_state = (pkt_rx.data[3] == '1');
-        *out_state = relay_state;
-        ESP_LOGI(TAG, "SYNC: Relay %u state = %d (RSSI:%d)", 
-                 relay_idx_1based, (int)relay_state, rssi(pkt_rx.rssi));
-        // Communication réussie : réinitialiser le compteur d'échecs
-        g_comm_failures[idx] = 0;
-        g_relay_offline[idx] = false;
-        return true;
-    } else {
-        ESP_LOGW(TAG, "SYNC: NO ACK for relay %u query (Timeout)", relay_idx_1based);
-        g_comm_failures[idx]++;
-        
-        // Marquer comme offline après plusieurs échecs
-        if (g_comm_failures[idx] >= MAX_COMM_FAILURES) {
-            if (!g_relay_offline[idx]) {
-                g_relay_offline[idx] = true;
-                ESP_LOGE(TAG, "SYNC: Relay %u marked as OFFLINE after %d consecutive failures!", 
-                         relay_idx_1based, g_comm_failures[idx]);
-            }
-        }
-        return false;
-    }
-}
-
-// --- Mise à jour de l'état Matter avec remontée vers Home Assistant ---
-// Cette fonction suit les bonnes pratiques Matter :
-// 1. Vérifie si l'état a vraiment changé avant de mettre à jour (évite les boucles)
-// 2. Met à jour g_state AVANT d'appeler attribute::update
-// 3. Utilise le verrouillage Matter Stack pour thread safety
-// 4. Home Assistant reçoit automatiquement la notification via subscription Matter
+// --- Matter state update (notifies Home Assistant) ----------------------
 static void update_matter_state(uint8_t relay_idx_0based, bool state)
 {
-    if (relay_idx_0based >= 8) return;
+    if (relay_idx_0based >= NUM_RELAYS) return;
 
     uint16_t endpoint_id = g_endpoint_ids[relay_idx_0based];
     if (endpoint_id == 0) {
@@ -267,83 +143,151 @@ static void update_matter_state(uint8_t relay_idx_0based, bool state)
         return;
     }
 
-    // BONNE PRATIQUE : Vérifier si l'état a vraiment changé avant de mettre à jour
-    // Cela évite d'envoyer des notifications inutiles et des boucles infinies
+    // Skip if already up to date (avoids redundant reports / feedback loops).
     if (g_state[relay_idx_0based] == state) {
-        // État déjà à jour, pas besoin de mettre à jour Matter
         return;
     }
 
-    // Mise à jour de la copie locale AVANT d'appeler attribute::update
-    // Cela garantit que le callback PRE_UPDATE ne déclenchera pas de commande RF
-    // car g_state[idx] == desired sera vrai
+    // Update the local copy BEFORE calling attribute::update so the PRE_UPDATE
+    // callback sees g_state == desired and does not re-trigger an RF command.
     g_state[relay_idx_0based] = state;
 
-    // Préparer la valeur de l'attribut
     esp_matter_attr_val_t val;
     memset(&val, 0, sizeof(esp_matter_attr_val_t));
-    val.type = 0x10; // ZCL Boolean (type standard pour les attributs booléens Matter)
+    val.type  = 0x10; // ZCL Boolean
     val.val.b = state;
-    
-    // --- VERROUILLAGE DU STACK MATTER (Thread Safety) ---
-    // CRITIQUE : Toute interaction avec Matter doit se faire depuis le thread Matter
-    // Cela garantit que Home Assistant reçoit la notification correctement
-    // PlatformMgr().LockChipStack() est équivalent à ScopedChipStackLock mais manuel
+
+    // All Matter interactions must happen with the CHIP stack lock held.
     chip::DeviceLayer::PlatformMgr().LockChipStack();
-    
-    // Mise à jour de l'attribut OnOff dans Matter
-    // Cela déclenche automatiquement une notification (report) vers Home Assistant
     esp_err_t err = esp_matter::attribute::update(
         endpoint_id,
         chip::app::Clusters::OnOff::Id,
         chip::app::Clusters::OnOff::Attributes::OnOff::Id,
         &val
     );
-    
-    // Libération du verrou : Matter se réveille et envoie la notification
     chip::DeviceLayer::PlatformMgr().UnlockChipStack();
-    // ------------------------------------
 
     if (err == ESP_OK) {
-        ESP_LOGI(TAG, "SYNC: Updated Matter state for relay %d (endpoint %d) -> %d (Home Assistant will be notified)", 
+        ESP_LOGI(TAG, "SYNC: Updated Matter state for relay %d (endpoint %d) -> %d",
                  relay_idx_0based + 1, endpoint_id, (int)state);
     } else {
         ESP_LOGE(TAG, "SYNC: Failed to update Matter state: %s", esp_err_to_name(err));
-        // En cas d'erreur, on pourrait restaurer g_state, mais généralement on laisse tel quel
     }
 }
 
-// --- Tâche Worker RF ---
-static void rf_worker_task(void *pvParameters)
+// --- High-level operations (own the g_* bookkeeping) ---------------------
+
+// Apply a "set state" command coming from Matter.
+static void rf_set_relay(uint8_t relay_1b, bool state)
 {
-    rf_command_t cmd;
-    ESP_LOGI(TAG, "RF Worker Task Started");
+    int idx = (int)relay_1b - 1;
+    bool ack_state = state;
 
-    // S'abonner au watchdog pour permettre l'appel de perform_rf_set_state qui contient des resets
-    esp_task_wdt_add(NULL);
+    ESP_LOGI(TAG, "RF: set relay %u -> %d", relay_1b, (int)state);
 
-    while (1) {
-        // Reset du watchdog à chaque tour de boucle
-        esp_task_wdt_reset();
-
-        // On attend une commande. Note: xQueueReceive avec portMAX_DELAY peut bloquer indéfiniment.
-        // Pour ne pas déclencher le watchdog pendant l'attente, on utilise un timeout
-        // et on boucle pour reset le watchdog.
-        if (xQueueReceive(rf_command_queue, &cmd, pdMS_TO_TICKS(1000)) == pdTRUE) {
-            // Commande reçue, on l'exécute (les resets internes à perform_rf_set_state fonctionneront)
-            perform_rf_set_state(cmd.relay_idx_1based, cmd.state);
-            vTaskDelay(pdMS_TO_TICKS(50)); 
+    if (rf_do_transaction('S', relay_1b, state, &ack_state)) {
+        g_comm_failures[idx] = 0;
+        g_relay_offline[idx] = false;
+        g_state[idx] = ack_state;
+        if (ack_state != state) {
+            ESP_LOGW(TAG, "RF: relay %u state mismatch (asked %d, got %d)",
+                     relay_1b, (int)state, (int)ack_state);
+        }
+    } else {
+        ESP_LOGW(TAG, "RF: NO ACK for relay %u set (timeout)", relay_1b);
+        if (g_comm_failures[idx] < 0xFF) g_comm_failures[idx]++;
+        if (g_comm_failures[idx] >= MAX_COMM_FAILURES && !g_relay_offline[idx]) {
+            g_relay_offline[idx] = true;
+            ESP_LOGE(TAG, "RF: relay %u marked OFFLINE after %d failures",
+                     relay_1b, g_comm_failures[idx]);
         }
     }
 }
 
-// --- Callbacks Matter ---
+// Drain and execute any pending Matter commands (keeps them responsive even
+// while a periodic sync sweep is in progress).
+static void rf_drain_commands(void)
+{
+    rf_command_t cmd;
+    while (xQueueReceive(rf_command_queue, &cmd, 0) == pdTRUE) {
+        rf_set_relay(cmd.relay_idx_1based, cmd.state);
+    }
+}
+
+// Periodic reconciliation: read each relay's real state and correct drift.
+static void rf_sync_all(void)
+{
+    for (int i = 0; i < NUM_RELAYS; i++) {
+        // Pending user commands take priority over the sync sweep.
+        rf_drain_commands();
+
+        uint8_t relay_1b = (uint8_t)(i + 1);
+        bool actual;
+
+        if (rf_do_transaction('Q', relay_1b, false, &actual)) {
+            g_comm_failures[i] = 0;
+            if (g_relay_offline[i]) {
+                ESP_LOGI(TAG, "SYNC: relay %u back ONLINE", relay_1b);
+                g_relay_offline[i] = false;
+            }
+
+            if (g_state[i] != actual) {
+                ESP_LOGW(TAG, "SYNC: mismatch relay %u (Matter=%d, relay=%d), correcting",
+                         relay_1b, (int)g_state[i], (int)actual);
+                bool ack;
+                if (rf_do_transaction('S', relay_1b, g_state[i], &ack)) {
+                    g_state[i] = ack;
+                } else {
+                    // Could not correct the relay: reflect reality in the UI.
+                    update_matter_state((uint8_t)i, actual);
+                }
+            }
+        } else {
+            if (g_comm_failures[i] < 0xFF) g_comm_failures[i]++;
+            if (g_comm_failures[i] >= MAX_COMM_FAILURES && !g_relay_offline[i]) {
+                g_relay_offline[i] = true;
+                ESP_LOGE(TAG, "SYNC: relay %u marked OFFLINE after %d failures",
+                         relay_1b, g_comm_failures[i]);
+            }
+        }
+
+        vTaskDelay(pdMS_TO_TICKS(RF_INTER_RELAY_MS));
+    }
+}
+
+// --- Single RF owner task ------------------------------------------------
+// One task owns the radio: it serves Matter commands (queue) with priority and
+// runs the periodic sync when idle. Pinned to core 1 to keep RF timing away
+// from the Wi-Fi/BLE/Matter stack (pinned to core 0 in sdkconfig).
+static void rf_task(void *pvParameters)
+{
+    ESP_LOGI(TAG, "RF task started (sync interval: %d s)", (int)SYNC_INTERVAL_SEC);
+
+    // Let Wi-Fi / Matter settle before hitting the radio hard.
+    vTaskDelay(pdMS_TO_TICKS(5000));
+
+    TickType_t next_sync = xTaskGetTickCount();
+    for (;;) {
+        TickType_t now = xTaskGetTickCount();
+        TickType_t wait = (next_sync > now) ? (next_sync - now) : 0;
+
+        rf_command_t cmd;
+        if (xQueueReceive(rf_command_queue, &cmd, wait) == pdTRUE) {
+            rf_set_relay(cmd.relay_idx_1based, cmd.state);
+            rf_drain_commands();
+        } else {
+            rf_sync_all();
+            next_sync = xTaskGetTickCount() + pdMS_TO_TICKS((uint32_t)SYNC_INTERVAL_SEC * 1000);
+        }
+    }
+}
+
+// --- Matter callbacks ----------------------------------------------------
 static esp_err_t app_attribute_update_cb(esp_matter::attribute::callback_type_t type,
                                         uint16_t endpoint_id, uint32_t cluster_id,
                                         uint32_t attribute_id, esp_matter_attr_val_t *val,
                                         void *priv_data)
 {
-    // On ne s'intéresse qu'à la phase PRE_UPDATE pour intercepter
     if (type != esp_matter::attribute::PRE_UPDATE) {
         return ESP_OK;
     }
@@ -351,33 +295,29 @@ static esp_err_t app_attribute_update_cb(esp_matter::attribute::callback_type_t 
     if (cluster_id == chip::app::Clusters::OnOff::Id &&
         attribute_id == chip::app::Clusters::OnOff::Attributes::OnOff::Id) {
 
-        int idx = (int)(intptr_t)priv_data; 
-        if (idx >= 0 && idx < 8) {
+        int idx = (int)(intptr_t)priv_data;
+        if (idx >= 0 && idx < NUM_RELAYS) {
             bool desired = val->val.b;
-            
-            // Vérifier si le relais est offline - bloquer la commande
+
+            // Reject commands to an offline relay (restore previous value).
             if (g_relay_offline[idx]) {
-                ESP_LOGE(TAG, "COMM ERROR: Relay %d is OFFLINE - command rejected! Communication failed.", idx + 1);
-                // Rejeter la commande en restaurant l'ancienne valeur
+                ESP_LOGE(TAG, "COMM: relay %d OFFLINE - command rejected", idx + 1);
                 val->val.b = g_state[idx];
                 return ESP_ERR_INVALID_STATE;
             }
-            
-            // Cette condition est CRUCIALE pour éviter la boucle infinie
-            // Quand update_matter_state() est appelé, g_state est déjà mis à jour,
-            // donc on n'entre PAS ici.
+
+            // Only enqueue on a real change (prevents feedback loops: when we
+            // call update_matter_state() ourselves, g_state is already updated).
             if (g_state[idx] != desired) {
                 rf_command_t cmd;
                 cmd.relay_idx_1based = (uint8_t)(idx + 1);
                 cmd.state = desired;
 
                 if (xQueueSend(rf_command_queue, &cmd, 0) != pdTRUE) {
-                    ESP_LOGE(TAG, "RF Queue full! Dropping command");
+                    ESP_LOGE(TAG, "RF queue full! Dropping command");
                 } else {
-                    ESP_LOGI(TAG, "Queued RF command for Relay %d", cmd.relay_idx_1based);
+                    ESP_LOGI(TAG, "Queued RF command for relay %d", cmd.relay_idx_1based);
                 }
-                
-                // On met à jour l'état local immédiatement
                 g_state[idx] = desired;
             }
         }
@@ -399,79 +339,6 @@ static void app_event_cb(const chip::DeviceLayer::ChipDeviceEvent *event, intptr
     }
 }
 
-// --- Tâche de synchronisation périodique ---
-// --- Tâche de synchronisation périodique ---
-static void sync_status_task(void *pvParameters)
-{
-    int sync_interval_sec = 30;
-    ESP_LOGI(TAG, "Sync Status Task Started (interval: %d seconds)", sync_interval_sec);
-
-    // 1. D'ABORD on attend que le système se stabilise (Wi-Fi, Matter, etc.)
-    // On ne s'enregistre PAS encore au watchdog ici, car on va dormir 5s.
-    vTaskDelay(pdMS_TO_TICKS(5000));
-
-    // 2. MAINTENANT on s'abonne au watchdog, juste avant d'entrer dans la boucle de travail
-    esp_task_wdt_add(NULL);
-
-    while (1) {
-        // Réinitialiser le watchdog au début de chaque cycle
-        esp_task_wdt_reset();
-        
-        for (int i = 0; i < 8; i++) {
-            uint8_t relay_idx_1based = (uint8_t)(i + 1);
-            bool actual_state;
-
-            // Réinitialiser le watchdog avant chaque opération RF
-            esp_task_wdt_reset();
-            
-            // On vérifie l'état réel via RF
-            if (query_rf_relay_state(relay_idx_1based, &actual_state)) {
-                
-                // Gestion du retour en ligne
-                if (g_relay_offline[i]) {
-                    ESP_LOGI(TAG, "SYNC: Relay %d is back ONLINE!", relay_idx_1based);
-                    g_relay_offline[i] = false;
-                }
-                
-                // Si différence avec Matter
-                if (g_state[i] != actual_state) {
-                    ESP_LOGW(TAG, "SYNC: Mismatch detected! Relay %d: Matter=%d, Relay=%d. Attempting correction...", 
-                             relay_idx_1based, (int)g_state[i], (int)actual_state);
-                    
-                    esp_task_wdt_reset();
-                    
-                    // Tentative de correction
-                    bool correction_success = sync_correct_relay_state(relay_idx_1based, g_state[i]);
-                    
-                    esp_task_wdt_reset();
-                    
-                    if (correction_success) {
-                        ESP_LOGI(TAG, "SYNC: Relay %d successfully corrected", relay_idx_1based);
-                    } else {
-                        ESP_LOGE(TAG, "SYNC: Correction failed for relay %d. Updating Matter UI instead.", relay_idx_1based);
-                        update_matter_state(i, actual_state);
-                    }
-                }
-            }
-            
-            // Petit délai entre les relais pour laisser respirer le CPU et le RF
-            vTaskDelay(pdMS_TO_TICKS(100));
-        }
-        
-        // Attente longue : On doit gérer le watchdog ici aussi si l'intervalle > 5s
-        // Le vTaskDelay bloque la tâche, donc on ne peut pas reset pendant ce temps.
-        // Solution : Soit on se désabonne temporairement, soit on boucle.
-        // Voici la méthode propre "boucle" pour garder la surveillance :
-        
-        int elapsed = 0;
-        while (elapsed < sync_interval_sec * 1000) {
-            vTaskDelay(pdMS_TO_TICKS(1000)); // On dort par tranches de 1s
-            esp_task_wdt_reset();           // On nourrit le chien
-            elapsed += 1000;
-        }
-    }
-}
-
 static void factory_reset_button_task(void *pvParameters)
 {
     gpio_reset_pin(GPIO_NUM_0);
@@ -489,7 +356,7 @@ static void factory_reset_button_task(void *pvParameters)
             }
             if (hold_sec >= 50) {
                 ESP_LOGE(TAG, "FACTORY RESET TRIGGERED!");
-                esp_matter::factory_reset(); 
+                esp_matter::factory_reset();
             }
         }
         vTaskDelay(pdMS_TO_TICKS(100));
@@ -514,7 +381,7 @@ static esp_err_t init_cc1101_from_kconfig(void)
 #elif defined(CONFIG_CC1101_SPEED_19200)
     mode = CSPEED_19200;
 #endif
- 
+
     esp_err_t ret = init(freq, mode);
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "CC1101 init failed");
@@ -550,9 +417,6 @@ extern "C" void app_main(void)
     rf_command_queue = xQueueCreate(10, sizeof(rf_command_t));
 
     bool cc1101_initialized = (init_cc1101_from_kconfig() == ESP_OK);
-    if (cc1101_initialized) {
-        xTaskCreate(rf_worker_task, "rf_worker", 4096, NULL, 5, NULL);
-    }
 
     esp_matter::node::config_t node_config;
     esp_matter::node_t *node = esp_matter::node::create(&node_config, app_attribute_update_cb, nullptr);
@@ -560,8 +424,8 @@ extern "C" void app_main(void)
         ESP_LOGE(TAG, "Failed to create Matter node!");
         return;
     }
-    
-    for (int i = 0; i < 8; i++) {
+
+    for (int i = 0; i < NUM_RELAYS; i++) {
         esp_matter::endpoint::on_off_light::config_t ep_cfg;
         ep_cfg.on_off.on_off = false;
         esp_matter::endpoint_t *endpoint = esp_matter::endpoint::on_off_light::create(node, &ep_cfg, esp_matter::ENDPOINT_FLAG_NONE, (void *)(intptr_t)i);
@@ -571,22 +435,21 @@ extern "C" void app_main(void)
         }
     }
 
-    // Vérifier le retour de esp_matter::start()
     ret = esp_matter::start(app_event_cb);
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "Matter start failed: %s (0x%x)", esp_err_to_name(ret), ret);
-        ESP_LOGE(TAG, "This might be due to corrupted NVS. Try factory reset or erase NVS partition.");
-        // Le système peut continuer en mode RF-only mais Matter ne fonctionnera pas
         ESP_LOGW(TAG, "Continuing in RF-only mode (Matter disabled)");
     } else {
         ESP_LOGI(TAG, "Matter started successfully");
     }
-    
+
     xTaskCreate(factory_reset_button_task, "factory_reset", 3072, NULL, 2, NULL);
-    
+
+    // Single RF owner task, pinned to the APP core (core 1) to isolate RF
+    // timing from the Wi-Fi/BLE/Matter stack (pinned to core 0).
     if (cc1101_initialized) {
-        xTaskCreate(sync_status_task, "sync_status", 4096, NULL, 3, NULL);
+        xTaskCreatePinnedToCore(rf_task, "rf_task", 6144, NULL, 5, NULL, 1);
     }
-    
+
     ESP_LOGI(TAG, "System Started");
 }
