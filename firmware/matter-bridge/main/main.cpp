@@ -38,6 +38,7 @@ static const char *TAG = "TX_MATTER";
 #define RF_TX_RETRIES       3     // (re)transmissions per transaction
 #define RF_ACK_TIMEOUT_MS   120   // ACK wait window per transmission
 #define RF_INTER_RELAY_MS   30    // breathing room between relays during sync
+#define RF_TASK_CORE        1     // APP core (isolated from Wi-Fi/BLE on core 0)
 #ifdef CONFIG_SYNC_STATUS_INTERVAL_SEC
 #define SYNC_INTERVAL_SEC   CONFIG_SYNC_STATUS_INTERVAL_SEC
 #else
@@ -102,26 +103,26 @@ static bool rf_do_transaction(char op, uint8_t relay_1b, bool set_state, bool *a
         bool tx_ok = sendData(tx); // false if channel busy (CCA) or FIFO error
 
         if (tx_ok) {
-            // Make sure we are listening, then block (sleep) until an ACK
-            // arrives or the per-attempt window elapses.
+            // Make sure we are listening, then wait for the ACK window.
             setRxState();
             int64_t deadline = esp_timer_get_time() + (int64_t)RF_ACK_TIMEOUT_MS * 1000;
             for (;;) {
-                int64_t now = esp_timer_get_time();
-                if (now >= deadline) break;
-                uint32_t rem_ms = (uint32_t)((deadline - now + 999) / 1000);
-                if (rem_ms == 0) rem_ms = 1;
+                int64_t rem = deadline - esp_timer_get_time();
+                if (rem <= 0) break;
+                uint32_t rem_ms = (uint32_t)((rem + 999) / 1000);
 
-                if (cc1101_wait_packet(rem_ms)) {
-                    if (receiveData(&rx) > 0 && rx.crc_ok &&
-                        rx.length >= 5 && rx.data[0] == 'A' &&
-                        (uint8_t)(rx.data[1] - '0') == relay_1b &&
-                        rx.data[4] == seq) {
-                        if (ack_state) *ack_state = (rx.data[3] == '1');
-                        return true;
-                    }
-                    // Not our ACK (stale/foreign): keep waiting until deadline.
+                // Wake on the GDO0 ISR, then ALWAYS poll the FIFO: a missed or
+                // coalesced interrupt must never strand a packet in the FIFO.
+                (void)cc1101_wait_packet(rem_ms);
+
+                if (receiveData(&rx) > 0 && rx.crc_ok &&
+                    rx.length >= 5 && rx.data[0] == 'A' &&
+                    (uint8_t)(rx.data[1] - '0') == relay_1b &&
+                    rx.data[4] == seq) {
+                    if (ack_state) *ack_state = (rx.data[3] == '1');
+                    return true;
                 }
+                // Not our ACK (empty FIFO / stale / foreign): keep waiting.
             }
         }
 
@@ -188,10 +189,14 @@ static void rf_set_relay(uint8_t relay_1b, bool state)
     if (rf_do_transaction('S', relay_1b, state, &ack_state)) {
         g_comm_failures[idx] = 0;
         g_relay_offline[idx] = false;
-        g_state[idx] = ack_state;
         if (ack_state != state) {
-            ESP_LOGW(TAG, "RF: relay %u state mismatch (asked %d, got %d)",
+            // The relay confirmed a different state than requested: publish the
+            // real state to Matter/HA instead of leaving a stale requested value.
+            ESP_LOGW(TAG, "RF: relay %u state mismatch (asked %d, got %d) - reflecting reality",
                      relay_1b, (int)state, (int)ack_state);
+            update_matter_state((uint8_t)idx, ack_state);
+        } else {
+            g_state[idx] = ack_state;
         }
     } else {
         ESP_LOGW(TAG, "RF: NO ACK for relay %u set (timeout)", relay_1b);
@@ -313,12 +318,16 @@ static esp_err_t app_attribute_update_cb(esp_matter::attribute::callback_type_t 
                 cmd.relay_idx_1based = (uint8_t)(idx + 1);
                 cmd.state = desired;
 
-                if (xQueueSend(rf_command_queue, &cmd, 0) != pdTRUE) {
-                    ESP_LOGE(TAG, "RF queue full! Dropping command");
-                } else {
+                if (xQueueSend(rf_command_queue, &cmd, 0) == pdTRUE) {
+                    // Only commit the desired state once the command is actually
+                    // queued, so Matter/HA never shows a state we never sent.
+                    g_state[idx] = desired;
                     ESP_LOGI(TAG, "Queued RF command for relay %d", cmd.relay_idx_1based);
+                } else {
+                    ESP_LOGE(TAG, "RF queue full: command rejected for relay %d", idx + 1);
+                    val->val.b = g_state[idx];
+                    return ESP_ERR_NO_MEM;
                 }
-                g_state[idx] = desired;
             }
         }
     }
@@ -445,10 +454,19 @@ extern "C" void app_main(void)
 
     xTaskCreate(factory_reset_button_task, "factory_reset", 3072, NULL, 2, NULL);
 
-    // Single RF owner task, pinned to the APP core (core 1) to isolate RF
-    // timing from the Wi-Fi/BLE/Matter stack (pinned to core 0).
+    // Single RF owner task, pinned to the APP core to isolate RF timing from
+    // the Wi-Fi/BLE/Matter stack (pinned to core 0). Falls back to no affinity
+    // on a single-core build.
     if (cc1101_initialized) {
-        xTaskCreatePinnedToCore(rf_task, "rf_task", 6144, NULL, 5, NULL, 1);
+#if CONFIG_FREERTOS_UNICORE
+        const BaseType_t rf_core = tskNO_AFFINITY;
+#else
+        const BaseType_t rf_core = RF_TASK_CORE;
+#endif
+        BaseType_t created = xTaskCreatePinnedToCore(rf_task, "rf_task", 6144, NULL, 5, NULL, rf_core);
+        if (created != pdPASS) {
+            ESP_LOGE(TAG, "Failed to create RF task (out of memory?)");
+        }
     }
 
     ESP_LOGI(TAG, "System Started");
