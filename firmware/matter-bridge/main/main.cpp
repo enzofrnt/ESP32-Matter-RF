@@ -454,6 +454,16 @@ extern "C" void app_main(void)
 
     xTaskCreate(factory_reset_button_task, "factory_reset", 3072, NULL, 2, NULL);
 
+    // Without a working radio no RF task consumes the command queue: mark all
+    // relays offline so the attribute callback rejects commands right away
+    // instead of silently queueing the first few and dropping the rest.
+    if (!cc1101_initialized) {
+        ESP_LOGE(TAG, "CC1101 unavailable: marking all relays OFFLINE");
+        for (int i = 0; i < NUM_RELAYS; i++) {
+            g_relay_offline[i] = true;
+        }
+    }
+
     // Single RF owner task, pinned to the APP core to isolate RF timing from
     // the Wi-Fi/BLE/Matter stack (pinned to core 0). Falls back to no affinity
     // on a single-core build.
