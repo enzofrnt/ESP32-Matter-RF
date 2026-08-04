@@ -126,8 +126,11 @@ static inline bool wait_gpio_level(int gpio, int level, uint32_t timeout_us)
 	return true;
 }
 
-// Wait until SPI MISO line goes low (bounded; MISO normally drops in <1us)
-#define wait_Miso() ((void)wait_gpio_level(CONFIG_MISO_GPIO, 0, 1000))
+// Wait until SPI MISO line goes low (bounded; MISO normally drops in <1us).
+// A stuck MISO is surfaced by init()'s PARTNUM/VERSION check (returns ESP_FAIL)
+// and by sendData()'s time-bounded MARCSTATE check (returns false), so the two
+// paths that matter (init and RF transaction) report the error to the caller.
+#define wait_Miso() ((void)wait_gpio_level(CONFIG_MISO_GPIO, 0, 5000))
 
 /**
  * Arduino Macros
@@ -486,8 +489,13 @@ esp_err_t init(uint8_t freq, uint8_t mode)
 	_packetAvailable = false;
 
 	// Semaphore used by cc1101_wait_packet() to block on incoming RF traffic
-	if (_pktSem == NULL)
+	if (_pktSem == NULL) {
 		_pktSem = xSemaphoreCreateBinary();
+		if (_pktSem == NULL) {
+			ESP_LOGE(TAG, "Unable to allocate CC1101 RX semaphore");
+			return ESP_ERR_NO_MEM;
+		}
+	}
 
 	if (freq == CFREQ_315) {
 		_powerMin = PA_MinPower_315;
@@ -547,7 +555,10 @@ esp_err_t init(uint8_t freq, uint8_t mode)
 	ESP_LOGI(TAG, "CC1101_PARTNUM %d", CHIP_PARTNUM);
 	ESP_LOGI(TAG, "CC1101_VERSION %d", CHIP_VERSION);
 	if (CHIP_PARTNUM != 0 || CHIP_VERSION != 20) {
-		ESP_LOGE(TAG, "CC1101 not installed");
+		// Wrong/garbage IDs also cover the "MISO stuck / SPI not responding"
+		// case: the SPI reads return 0x00/0xFF instead of the expected values.
+		ESP_LOGE(TAG, "CC1101 not detected (PARTNUM=%d VERSION=%d) - check wiring/MISO/SPI",
+			 CHIP_PARTNUM, CHIP_VERSION);
 		return ESP_FAIL;
 	}
 	return ESP_OK;
@@ -686,17 +697,19 @@ bool sendData(CCPACKET packet)
 	// Enter RX state
 	setRxState();
 
-	int tries = 0;
-	// Check that the RX state has been entered
-	while (tries++ < 1000 && ((marcState = readStatusReg(CC1101_MARCSTATE)) & 0x1F) != 0x0D)
+	// Check that the RX state has been entered (time-bounded, ~30 ms). This is
+	// also the effective "chip responsive" gate for a transmission: if MISO is
+	// stuck the reads never yield the expected state and we bail with false.
+	int64_t rx_deadline = esp_timer_get_time() + 30000;
+	while (((marcState = readStatusReg(CC1101_MARCSTATE)) & 0x1F) != 0x0D)
 	{
 		if (marcState == 0x11)		// RX_OVERFLOW
 			flushRxFifo();		// flush receive queue
-	}
-	if (tries >= 1000) {
-		// MARCSTATE never reached the expected RX state (chip unresponsive).
-		_rfState = RFSTATE_RX;
-		return false;
+		if (esp_timer_get_time() > rx_deadline) {
+			// MARCSTATE never reached the expected RX state (chip unresponsive).
+			_rfState = RFSTATE_RX;
+			return false;
+		}
 	}
 
 	delayMicroseconds(500);
@@ -725,8 +738,10 @@ bool sendData(CCPACKET packet)
 		return false;
 	}
 
-	// Wait for the sync word to be transmitted (bounded: GDO0 asserts high)
-	if (!wait_gpio_level(CONFIG_GDO0_GPIO, HIGH, 100000)) {
+	// Wait for the sync word to be transmitted (bounded: GDO0 asserts high).
+	// 50 ms is a large margin over the real airtime (~3 ms for our frames,
+	// ~13 ms for a full 61-byte packet); the cap is only hit on a fault.
+	if (!wait_gpio_level(CONFIG_GDO0_GPIO, HIGH, 50000)) {
 		setIdleState();
 		flushTxFifo();
 		setRxState();
@@ -735,7 +750,7 @@ bool sendData(CCPACKET packet)
 	}
 
 	// Wait until the end of the packet transmission (bounded: GDO0 de-asserts)
-	if (!wait_gpio_level(CONFIG_GDO0_GPIO, LOW, 100000)) {
+	if (!wait_gpio_level(CONFIG_GDO0_GPIO, LOW, 50000)) {
 		setIdleState();
 		flushTxFifo();
 		setRxState();
