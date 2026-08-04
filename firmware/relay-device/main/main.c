@@ -127,14 +127,15 @@ static void relay_init(void)
     }
 }
 
-static void send_ack(uint8_t relay_idx_1based, uint8_t state)
+static void send_ack(uint8_t relay_idx_1based, uint8_t state, uint8_t seq)
 {
     CCPACKET ack;
     ack.data[0] = 'A';
     ack.data[1] = (uint8_t)('0' + relay_idx_1based);
     ack.data[2] = ':';
     ack.data[3] = (uint8_t)(state ? '1' : '0');
-    ack.length = 4;
+    ack.data[4] = seq; // echo the request sequence number so the bridge can match it
+    ack.length = 5;
     sendData(ack);
 }
 
@@ -145,55 +146,64 @@ static void rx_task(void *pvParameter)
     CCPACKET pkt;
 
     while (1) {
-        if (packet_available()) {
-            if (receiveData(&pkt) > 0) {
-                if (!pkt.crc_ok) {
-                    ESP_LOGE(TAG, "crc not ok");
-                    continue;
-                }
+        // Block (sleep) until the GDO0 ISR signals an incoming packet, with a
+        // periodic fallback so we always re-check the FIFO.
+        if (!cc1101_wait_packet(1000)) {
+            continue;
+        }
 
-                ESP_LOGI(TAG, "RX packet len=%d rssi=%ddBm lqi=%d",
-                         pkt.length, rssi(pkt.rssi), lqi(pkt.lqi));
-                
+        if (receiveData(&pkt) <= 0) {
+            continue;
+        }
+        if (!pkt.crc_ok) {
+            ESP_LOGE(TAG, "crc not ok");
+            continue;
+        }
 
-                // Expect "S<digit><0|1>" - Set state command
-                if (pkt.length >= 3 && pkt.data[0] == 'S' && 
-                    pkt.data[1] >= '1' && pkt.data[1] <= '8' &&
-                    (pkt.data[2] == '0' || pkt.data[2] == '1')) {
-                    uint8_t relay = (uint8_t)(pkt.data[1] - '0'); // 1..8
-                    uint8_t target_state = (uint8_t)(pkt.data[2] - '0'); // 0 ou 1
-                    int idx = (int)relay - 1;
+        ESP_LOGI(TAG, "RX packet len=%d rssi=%ddBm lqi=%d",
+                 pkt.length, rssi(pkt.rssi), lqi(pkt.lqi));
 
-                    // Mise à jour directe de l'état (pas de toggle)
-                    relay_state[idx] = target_state;
-                    gpio_set_level(relay_pins[idx], relay_state[idx] ? RELAY_ON_LEVEL : RELAY_OFF_LEVEL);
+        // Expect "S<digit><0|1>[seq]" - Set state command
+        if (pkt.length >= 3 && pkt.data[0] == 'S' &&
+            pkt.data[1] >= '1' && pkt.data[1] <= '8' &&
+            (pkt.data[2] == '0' || pkt.data[2] == '1')) {
+            uint8_t relay = (uint8_t)(pkt.data[1] - '0'); // 1..8
+            uint8_t target_state = (uint8_t)(pkt.data[2] - '0'); // 0 or 1
+            uint8_t seq = (pkt.length >= 4) ? pkt.data[3] : 0;
+            int idx = (int)relay - 1;
 
-                    ESP_LOGI(TAG, "Set relay %u -> %u", relay, relay_state[idx]);
+            bool changed = (relay_state[idx] != target_state);
 
-                    // Sauvegarder l'état dans NVS
-                    save_relay_states();
+            // Apply the state and drive the GPIO immediately.
+            relay_state[idx] = target_state;
+            gpio_set_level(relay_pins[idx], relay_state[idx] ? RELAY_ON_LEVEL : RELAY_OFF_LEVEL);
+            ESP_LOGI(TAG, "Set relay %u -> %u", relay, relay_state[idx]);
 
-                    // Envoi de l'ACK avec l'état confirmé
-                    send_ack(relay, relay_state[idx]);
-                }
-                // Expect "Q<digit>" - Query state command
-                else if (pkt.length >= 2 && pkt.data[0] == 'Q' && 
-                         pkt.data[1] >= '1' && pkt.data[1] <= '8') {
-                    uint8_t relay = (uint8_t)(pkt.data[1] - '0'); // 1..8
-                    int idx = (int)relay - 1;
+            // ACK FIRST so it is not delayed by the (slow) NVS commit and stays
+            // inside the bridge's ACK window.
+            send_ack(relay, relay_state[idx], seq);
 
-                    // Réponse avec l'état actuel du relais
-                    ESP_LOGI(TAG, "Query relay %u -> current state %u", relay, relay_state[idx]);
-                    send_ack(relay, relay_state[idx]);
-                } else {
-                    ESP_LOGW(TAG, "Unknown command: len=%d, data[0]=0x%02x('%c')", 
-                             pkt.length, 
-                             pkt.data[0],
-                             (pkt.data[0] >= 32 && pkt.data[0] < 127) ? pkt.data[0] : '?');
-                }
+            // Persist AFTER the ACK, and only when the state actually changed
+            // (reduces flash wear and avoids unnecessary erase latency).
+            if (changed) {
+                save_relay_states();
             }
         }
-        vTaskDelay(1);
+        // Expect "Q<digit>[seq]" - Query state command
+        else if (pkt.length >= 2 && pkt.data[0] == 'Q' &&
+                 pkt.data[1] >= '1' && pkt.data[1] <= '8') {
+            uint8_t relay = (uint8_t)(pkt.data[1] - '0'); // 1..8
+            uint8_t seq = (pkt.length >= 3) ? pkt.data[2] : 0;
+            int idx = (int)relay - 1;
+
+            ESP_LOGI(TAG, "Query relay %u -> current state %u", relay, relay_state[idx]);
+            send_ack(relay, relay_state[idx], seq);
+        } else {
+            ESP_LOGW(TAG, "Unknown command: len=%d, data[0]=0x%02x('%c')",
+                     pkt.length,
+                     pkt.data[0],
+                     (pkt.data[0] >= 32 && pkt.data[0] < 127) ? pkt.data[0] : '?');
+        }
     }
 
     vTaskDelete(NULL);
