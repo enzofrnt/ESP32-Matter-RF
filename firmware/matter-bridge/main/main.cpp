@@ -16,6 +16,7 @@
 
 extern "C" {
 #include <cc1101.h>
+#include <rf_protocol.h>
 }
 
 #include <esp_matter.h>
@@ -90,7 +91,7 @@ static bool rf_do_transaction(char op, uint8_t relay_1b, bool set_state, bool *a
 
     tx.data[0] = (uint8_t)op;
     tx.data[1] = (uint8_t)('0' + relay_1b);
-    if (op == 'S') {
+    if (op == RF_PROTO_OP_SET) {
         tx.data[2] = (uint8_t)(set_state ? '1' : '0');
         tx.data[3] = seq;
         tx.length  = 4;
@@ -116,7 +117,7 @@ static bool rf_do_transaction(char op, uint8_t relay_1b, bool set_state, bool *a
                 (void)cc1101_wait_packet(rem_ms);
 
                 if (receiveData(&rx) > 0 && rx.crc_ok &&
-                    rx.length >= 5 && rx.data[0] == 'A' &&
+                    rx.length >= RF_PROTO_ACK_LEN && rx.data[0] == RF_PROTO_OP_ACK &&
                     (uint8_t)(rx.data[1] - '0') == relay_1b &&
                     rx.data[4] == seq) {
                     if (ack_state) *ack_state = (rx.data[3] == '1');
@@ -186,7 +187,7 @@ static void rf_set_relay(uint8_t relay_1b, bool state)
 
     ESP_LOGI(TAG, "RF: set relay %u -> %d", relay_1b, (int)state);
 
-    if (rf_do_transaction('S', relay_1b, state, &ack_state)) {
+    if (rf_do_transaction(RF_PROTO_OP_SET, relay_1b, state, &ack_state)) {
         g_comm_failures[idx] = 0;
         g_relay_offline[idx] = false;
         if (ack_state != state) {
@@ -229,7 +230,7 @@ static void rf_sync_all(void)
         uint8_t relay_1b = (uint8_t)(i + 1);
         bool actual;
 
-        if (rf_do_transaction('Q', relay_1b, false, &actual)) {
+        if (rf_do_transaction(RF_PROTO_OP_QUERY, relay_1b, false, &actual)) {
             g_comm_failures[i] = 0;
             if (g_relay_offline[i]) {
                 ESP_LOGI(TAG, "SYNC: relay %u back ONLINE", relay_1b);
@@ -240,7 +241,7 @@ static void rf_sync_all(void)
                 ESP_LOGW(TAG, "SYNC: mismatch relay %u (Matter=%d, relay=%d), correcting",
                          relay_1b, (int)g_state[i], (int)actual);
                 bool ack;
-                if (rf_do_transaction('S', relay_1b, g_state[i], &ack)) {
+                if (rf_do_transaction(RF_PROTO_OP_SET, relay_1b, g_state[i], &ack)) {
                     g_state[i] = ack;
                 } else {
                     // Could not correct the relay: reflect reality in the UI.
@@ -397,8 +398,7 @@ static esp_err_t init_cc1101_from_kconfig(void)
         return ESP_FAIL;
     }
 
-    uint8_t syncWord[2] = {199, 10};
-    setSyncWordArray(syncWord);
+    setSyncWord(RF_PROTO_SYNC_H, RF_PROTO_SYNC_L);
     int channel = 0;
 #ifdef CONFIG_CC1101_CHANNEL
     channel = CONFIG_CC1101_CHANNEL;

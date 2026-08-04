@@ -12,6 +12,7 @@
 #include "driver/gpio.h"
 
 #include <cc1101.h>
+#include <rf_protocol.h>
 
 static const char *TAG = "RX";
 
@@ -130,12 +131,12 @@ static void relay_init(void)
 static void send_ack(uint8_t relay_idx_1based, uint8_t state, uint8_t seq)
 {
     CCPACKET ack;
-    ack.data[0] = 'A';
+    ack.data[0] = RF_PROTO_OP_ACK;
     ack.data[1] = (uint8_t)('0' + relay_idx_1based);
     ack.data[2] = ':';
     ack.data[3] = (uint8_t)(state ? '1' : '0');
     ack.data[4] = seq; // echo the request sequence number so the bridge can match it
-    ack.length = 5;
+    ack.length = RF_PROTO_ACK_LEN;
     sendData(ack);
 }
 
@@ -164,7 +165,7 @@ static void rx_task(void *pvParameter)
                  pkt.length, rssi(pkt.rssi), lqi(pkt.lqi));
 
         // Expect "S<digit><0|1>[seq]" - Set state command
-        if (pkt.length >= 3 && pkt.data[0] == 'S' &&
+        if (pkt.length >= 3 && pkt.data[0] == RF_PROTO_OP_SET &&
             pkt.data[1] >= '1' && pkt.data[1] <= '8' &&
             (pkt.data[2] == '0' || pkt.data[2] == '1')) {
             uint8_t relay = (uint8_t)(pkt.data[1] - '0'); // 1..8
@@ -190,7 +191,7 @@ static void rx_task(void *pvParameter)
             }
         }
         // Expect "Q<digit>[seq]" - Query state command
-        else if (pkt.length >= 2 && pkt.data[0] == 'Q' &&
+        else if (pkt.length >= 2 && pkt.data[0] == RF_PROTO_OP_QUERY &&
                  pkt.data[1] >= '1' && pkt.data[1] <= '8') {
             uint8_t relay = (uint8_t)(pkt.data[1] - '0'); // 1..8
             uint8_t seq = (pkt.length >= 3) ? pkt.data[2] : 0;
@@ -251,8 +252,7 @@ void app_main(void)
         while (1) vTaskDelay(1);
     }
 
-    uint8_t syncWord[2] = {199, 10};
-    setSyncWordArray(syncWord);
+    setSyncWord(RF_PROTO_SYNC_H, RF_PROTO_SYNC_L);
     setChannel(CONFIG_CC1101_CHANNEL);
     disableAddressCheck();
 
