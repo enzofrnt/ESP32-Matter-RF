@@ -146,11 +146,11 @@ static void rx_task(void *pvParameter)
     CCPACKET pkt;
 
     while (1) {
-        // Block (sleep) until the GDO0 ISR signals an incoming packet, with a
-        // periodic fallback so we always re-check the FIFO.
-        if (!cc1101_wait_packet(1000)) {
-            continue;
-        }
+        // Wake on the GDO0 ISR, then ALWAYS poll the FIFO (the 1 s timeout acts
+        // as a periodic fallback): a missed/coalesced interrupt must never
+        // strand a received frame in the FIFO. receiveData() also recovers the
+        // radio from an RX-FIFO overflow (it flushes and re-enters RX).
+        (void)cc1101_wait_packet(1000);
 
         if (receiveData(&pkt) <= 0) {
             continue;
