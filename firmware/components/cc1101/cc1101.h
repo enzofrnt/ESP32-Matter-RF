@@ -553,6 +553,21 @@ void setTxPowerAmp(uint8_t paLevel);
  * Check if Packet is received
  */
 uint8_t packet_available();
+
+/**
+ * cc1101_wait_packet
+ *
+ * Block until the GDO0 end-of-packet interrupt signals that a packet has been
+ * received, or until the timeout elapses. This lets the caller sleep (yielding
+ * the CPU to other tasks such as the Matter/Wi-Fi stack) instead of busy-polling.
+ *
+ * @param timeout_ms Maximum time to wait, in milliseconds
+ *
+ * Return:
+ *  true  if a packet reception was signaled before the timeout
+ *  false on timeout
+ */
+bool cc1101_wait_packet(uint32_t timeout_ms);
 #endif
 
 
