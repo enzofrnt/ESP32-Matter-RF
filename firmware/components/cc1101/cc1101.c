@@ -27,10 +27,12 @@
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "freertos/semphr.h"
 
 #include <driver/spi_master.h>
 #include <driver/gpio.h>
 #include "esp_log.h"
+#include "esp_timer.h"
 
 #include "cc1101.h"
 
@@ -75,9 +77,15 @@ static uint8_t _syncWord[2];
 static uint8_t _devAddress;
 
 /**
- * Packet available
+ * Packet available (written from ISR context, read from a task -> volatile)
  */
-static bool _packetAvailable;
+static volatile bool _packetAvailable;
+
+/**
+ * Binary semaphore signaled by the GDO0 ISR on end-of-packet reception.
+ * Allows tasks to block (and yield the CPU) while waiting for RF traffic.
+ */
+static SemaphoreHandle_t _pktSem = NULL;
 
 /**
  * Power level
@@ -96,17 +104,30 @@ static uint8_t _powerMax;
 // Deselect (SPI) CC1101
 //#define cc1101_Deselect() digitalWrite(SS, HIGH)
 #define cc1101_Deselect() gpio_set_level(CONFIG_CSN_GPIO, HIGH)
-// Wait until SPI MISO line goes low
-//#define wait_Miso() while(digitalRead(MISO)>0)
-#define wait_Miso() while(gpio_get_level(CONFIG_MISO_GPIO)>0)
-//#define wait_Miso() (void)0
 // Get GDO0 pin state
 //#define getGDO0state() digitalRead(GDO0)
-#define getGDO0state()gpio_get_level(CONFIG_GDO0_GPIO)
-// Wait until GDO0 line goes high
-#define wait_GDO0_high() while(!getGDO0state())
-// Wait until GDO0 line goes low
-#define wait_GDO0_low() while(getGDO0state())
+#define getGDO0state() gpio_get_level(CONFIG_GDO0_GPIO)
+
+/**
+ * wait_gpio_level
+ *
+ * Bounded busy-wait until a GPIO reaches the requested level.
+ * Returns false if the level is not reached within timeout_us microseconds.
+ * This replaces the original unbounded `while(...)` spins that could hang a
+ * CPU core forever (starving the Matter/Wi-Fi stack and tripping the watchdog).
+ */
+static inline bool wait_gpio_level(int gpio, int level, uint32_t timeout_us)
+{
+	int64_t start = esp_timer_get_time();
+	while (gpio_get_level(gpio) != level) {
+		if ((esp_timer_get_time() - start) > (int64_t)timeout_us)
+			return false;
+	}
+	return true;
+}
+
+// Wait until SPI MISO line goes low (bounded; MISO normally drops in <1us)
+#define wait_Miso() ((void)wait_gpio_level(CONFIG_MISO_GPIO, 0, 1000))
 
 /**
  * Arduino Macros
@@ -434,6 +455,15 @@ void setCCregs(void)
 static void IRAM_ATTR gpio_isr_handler(void *arg)
 {
 	_packetAvailable = true;
+
+	// Ignore the GDO0 edge produced by our OWN transmission (end of TX):
+	// only signal the semaphore for genuine incoming packets.
+	if (_rfState != RFSTATE_TX && _pktSem != NULL) {
+		BaseType_t hpw = pdFALSE;
+		xSemaphoreGiveFromISR(_pktSem, &hpw);
+		if (hpw == pdTRUE)
+			portYIELD_FROM_ISR();
+	}
 }
 
 /**
@@ -454,6 +484,10 @@ esp_err_t init(uint8_t freq, uint8_t mode)
 	_syncWord[1] = CC1101_DEFVAL_SYNC0; // 0x47
 	_devAddress = CC1101_DEFVAL_ADDR; // 0xFF
 	_packetAvailable = false;
+
+	// Semaphore used by cc1101_wait_packet() to block on incoming RF traffic
+	if (_pktSem == NULL)
+		_pktSem = xSemaphoreCreateBinary();
 
 	if (freq == CFREQ_315) {
 		_powerMin = PA_MinPower_315;
@@ -660,7 +694,8 @@ bool sendData(CCPACKET packet)
 			flushRxFifo();		// flush receive queue
 	}
 	if (tries >= 1000) {
-		// TODO: MarcState sometimes never enters the expected state; this is a hack workaround.
+		// MARCSTATE never reached the expected RX state (chip unresponsive).
+		_rfState = RFSTATE_RX;
 		return false;
 	}
 
@@ -690,16 +725,25 @@ bool sendData(CCPACKET packet)
 		return false;
 	}
 
-	// Wait for the sync word to be transmitted
-	ESP_LOGD(TAG, "b wait_GDO0_high");
-	wait_GDO0_high();
+	// Wait for the sync word to be transmitted (bounded: GDO0 asserts high)
+	if (!wait_gpio_level(CONFIG_GDO0_GPIO, HIGH, 100000)) {
+		setIdleState();
+		flushTxFifo();
+		setRxState();
+		_rfState = RFSTATE_RX;
+		return false;
+	}
 
-	// Wait until the end of the packet transmission
-	ESP_LOGD(TAG, "b wait_GDO0_low");
-	wait_GDO0_low();
+	// Wait until the end of the packet transmission (bounded: GDO0 de-asserts)
+	if (!wait_gpio_level(CONFIG_GDO0_GPIO, LOW, 100000)) {
+		setIdleState();
+		flushTxFifo();
+		setRxState();
+		_rfState = RFSTATE_RX;
+		return false;
+	}
 
 	// Check that the TX FIFO is empty
-	ESP_LOGD(TAG, "b readStatusReg");
 	if((readStatusReg(CC1101_TXBYTES) & 0x7F) == 0)
 		res = true;
 
@@ -826,5 +870,17 @@ uint8_t packet_available()
 		return 1;
 	}
 	return 0;
+}
+
+/**
+ * cc1101_wait_packet
+ *
+ * Block on the GDO0 ISR semaphore until a packet is signaled or timeout.
+ */
+bool cc1101_wait_packet(uint32_t timeout_ms)
+{
+	if (_pktSem == NULL)
+		return false;
+	return xSemaphoreTake(_pktSem, pdMS_TO_TICKS(timeout_ms)) == pdTRUE;
 }
 
